@@ -1,6 +1,7 @@
 #include "UI.h"
 #include "main.h"
 #include "driver_st7789.h"
+#include "afe_ctrl.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <math.h>
@@ -79,13 +80,24 @@ static const float g_cycle_mult[TB_TABLE_SIZE] = {
 volatile uint8_t s_current_tb_idx = TB_MID_INDEX;
 static uint8_t s_auto_tb_enable = 1;
 
-void ui_update_topbar_volt_div(void)
+void ui_update_topbar_volt_div(uint8_t force)
 {
-    char buf[16];
-    float v_div = 1.5f / (float)g_v_scale;
+    static uint8_t  s_last_range = 0xFF;
+    static uint16_t s_last_scale = 0xFFFF;
+    uint8_t cur_range = AFE_GetRange();
 
-    if (v_div >= 1.0f) {
+    if (!force && cur_range == s_last_range && g_v_scale == s_last_scale) return;
+    s_last_range = cur_range;
+    s_last_scale = g_v_scale;
+
+    char buf[16];
+    // 纵向网格 30px/格，100px = 半满幅 -> 1格 = 0.3 * V_half_fs / 总增益 / 缩放倍数
+    float v_div = (0.3f * AFE_ADC_HALF_FS_V / AFE_GetTotalGain()) / (float)g_v_scale;
+
+    if (v_div >= 10.0f) {
         snprintf(buf, sizeof(buf), "VB:%.1fV", v_div);
+    } else if (v_div >= 1.0f) {
+        snprintf(buf, sizeof(buf), "VB:%.2fV", v_div);
     } else {
         snprintf(buf, sizeof(buf), "VB:%dmV", (int)(v_div * 1000.0f + 0.5f));
     }
@@ -93,7 +105,6 @@ void ui_update_topbar_volt_div(void)
     st7789_fill_rect(175, 1, 260, 23, ST7789_COLOR_BLACK);
     st7789_write_string(175, 4, buf, ST7789_COLOR_YELLOW, ST7789_FONT_16);
 }
-
 /**
  * @brief 单周期锁定与手动缩放步进换算
  */
@@ -147,7 +158,7 @@ void ui_update_topbar_timebase(uint8_t tb_idx, uint8_t force)
 
 uint8_t wave_adc_to_screen_y(uint16_t adc_val)
 {
-    int32_t delta = (int32_t)adc_val - 2048;
+    int32_t delta = (int32_t)adc_val - AFE_GetZeroCode();
     int32_t y = WAVE_CENTER_Y - (int32_t)(delta * g_v_scale * 100 / 2048) + g_y_offset;
 
     if (y < WAVE_AREA_TOP)    y = WAVE_AREA_TOP;
@@ -415,7 +426,7 @@ void page_wave(void)
     st7789_write_string(1, 1, "WAVE", ST7789_COLOR_GREEN, ST7789_FONT_24);
 
     ui_update_topbar_timebase(s_current_tb_idx, 1);
-    ui_update_topbar_volt_div();
+    ui_update_topbar_volt_div(1);
 
     char strtemp[4] = {'\0'};
     snprintf(strtemp, sizeof(strtemp), "%dX", g_v_scale);

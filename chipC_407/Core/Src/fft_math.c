@@ -1,5 +1,6 @@
 #include "fft_math.h"
 #include "UI.h"
+#include "afe_ctrl.h"
 #include <math.h>
 
 #define MIN_LAG     2
@@ -52,10 +53,12 @@ void measure_signal(const uint16_t *adc_buf, uint16_t len, float fs)
         if (mid < v_min_raw) v_min_raw = mid;
     }
 
-    current_params.vavg = ((avg_raw - 2048.0f) / 2048.0f) * 5.0f;
-    current_params.vmax = (((float)v_max_raw - 2048.0f) / 2048.0f) * 5.0f;
-    current_params.vmin = (((float)v_min_raw - 2048.0f) / 2048.0f) * 5.0f;
-    current_params.vpp  = current_params.vmax - current_params.vmin;
+    current_params.raw_max = v_max_raw;
+    current_params.raw_min = v_min_raw;
+    current_params.vavg    = AFE_RawToInputVoltage(avg_raw);
+    current_params.vmax    = AFE_RawToInputVoltage((float)v_max_raw);
+    current_params.vmin    = AFE_RawToInputVoltage((float)v_min_raw);
+    current_params.vpp     = current_params.vmax - current_params.vmin;
 
     // 3. 噪声门限检查 (纯直流判定)
     if ((v_max_raw - v_min_raw) < 20) {

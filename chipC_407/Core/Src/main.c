@@ -17,6 +17,7 @@
 #include "UI.h"
 #include "ble_ssp.h"
 #include "fft_math.h"
+#include "afe_ctrl.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -186,7 +187,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
   st7789_init();
   page_console();
-
+  AFE_Init();
   console_print("TEST#1");
   st7789_display_on();
   HAL_UART_Receive_IT(&huart1, (uint8_t *)&rx_data, 1);
@@ -225,7 +226,7 @@ int main(void)
       snprintf(strtemp, sizeof(strtemp), "%dX", g_v_scale);
       st7789_fill_rect(280, 1, 319, 23, ST7789_COLOR_BLACK);
       st7789_write_string(280, 1, strtemp, ST7789_COLOR_RED, ST7789_FONT_24);
-      ui_update_topbar_volt_div();
+      ui_update_topbar_volt_div(1);
       wave_div_change_flag = 0;
     }
 
@@ -246,7 +247,11 @@ int main(void)
         if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_READY) {
           memcpy(adc_buf, raw_adc_buf, 1024 * sizeof(uint16_t));
           measure_signal(adc_buf, 1024, g_active_fs);
-          current_state = Fine_Init;
+          if (AFE_AutoRangeUpdate(current_params.raw_min, current_params.raw_max)) {
+            current_state = Coarse_Init; // 换挡后等待下一帧(33ms)建立稳定
+          } else {
+            current_state = Fine_Init;
+          }
         } else if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_ERROR ||
                   (HAL_GetTick() - wait_start_tick > 100)) {
           DCMI_ForceReset();
@@ -254,32 +259,30 @@ int main(void)
         }
         break;
 
-        case Fine_Init:
-        {
-          if (current_params.freq >= 5500.0f) {
-            // 高频：1x 直采，硬件时钟 >= 1 MHz
-            float target_fs = current_params.freq * 128.0f;
-            if (target_fs < 1000000.0f) target_fs = 1000000.0f;
-            g_decim_factor = 1;
-            g_active_fs = TIM1_SetSampleRate(target_fs);
-            DCMI_StartCapture(512);
-          } else if (s_current_tb_idx >= 10) {
-            // 2ms 大时基：硬件 1 MHz 采 8192 点，8x 抽取等效 125 kHz（窗口 8.19ms）
-            float hw_fs = TIM1_SetSampleRate(1000000.0f);
-            g_decim_factor = 8;
-            g_active_fs = hw_fs / 8.0f;
-            DCMI_StartCapture(4096);
-          } else {
-            // 常规低频：硬件 1 MHz 采 4096 点，4x 抽取等效 250 kHz（窗口 4.10ms）
-            float hw_fs = TIM1_SetSampleRate(1000000.0f);
-            g_decim_factor = 4;
-            g_active_fs = hw_fs / 4.0f;
-            DCMI_StartCapture(2048);
-          }
-          wait_start_tick = HAL_GetTick();
-          current_state = Fine_Wait;
+      case Fine_Init:
+        if (current_params.freq >= 5500.0f) {
+          // 高频：1x 直采，硬件时钟 >= 1 MHz
+          float target_fs = current_params.freq * 128.0f;
+          if (target_fs < 1000000.0f) target_fs = 1000000.0f;
+          g_decim_factor = 1;
+          g_active_fs = TIM1_SetSampleRate(target_fs);
+          DCMI_StartCapture(512);
+        } else if (s_current_tb_idx >= 10) {
+          // 2ms 大时基：硬件 1 MHz 采 8192 点，8x 抽取等效 125 kHz（窗口 8.19ms）
+          float hw_fs = TIM1_SetSampleRate(1000000.0f);
+          g_decim_factor = 8;
+          g_active_fs = hw_fs / 8.0f;
+          DCMI_StartCapture(4096);
+        } else {
+          // 常规低频：硬件 1 MHz 采 4096 点，4x 抽取等效 250 kHz（窗口 4.10ms）
+          float hw_fs = TIM1_SetSampleRate(1000000.0f);
+          g_decim_factor = 4;
+          g_active_fs = hw_fs / 4.0f;
+          DCMI_StartCapture(2048);
         }
-        break;
+        wait_start_tick = HAL_GetTick();
+        current_state = Fine_Wait;
+      break;
       case Fine_Wait:
         if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_READY) {
           if (g_decim_factor > 1) {
@@ -359,6 +362,7 @@ int main(void)
 
             if (current_page == PAGE_WAVE) {
                 ui_update_topbar_timebase(tb_idx, 0);
+                ui_update_topbar_volt_div(0);
                 for (int i = 0; i < 320; i++) {
                     int32_t sample_pos = (int32_t)trig_idx + (int32_t)((i + g_x_offset) * sample_step);
                     if (sample_pos < 0 || sample_pos > 1023) {
@@ -368,6 +372,19 @@ int main(void)
                     }
                 }
                 screen_draw_frame(g_last_wave, g_curr_wave, 320);
+            } else if (current_page == PAGE_PARAM) {
+              param_refresh_all();
+              float param_step = (period_pts * 2.0f) / 320.0f;
+              if (param_step < 0.1f) param_step = 0.1f;
+              if (param_step > 2.0f) param_step = 2.0f;
+
+              for (int i = 0; i < 320; i++) {
+                  int32_t sample_pos = (int32_t)trig_idx + (int32_t)(i * param_step);
+                  if (sample_pos < 0)    sample_pos = 0;
+                  if (sample_pos > 1023) sample_pos = 1023;
+                  g_curr_wave[i] = wave_adc_to_param_y(adc_buf[sample_pos]);
+              }
+              param_draw_frame(g_last_wave, g_curr_wave, 320);
             }
         }
 

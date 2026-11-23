@@ -39,7 +39,7 @@ void console_printf(const char *fmt, ...);
 
 void page_wave(void);
 void wave_draw_grid(void);
-void ui_update_topbar_volt_div(void);
+void ui_update_topbar_volt_div(uint8_t force);
 
 extern volatile int16_t g_x_offset;
 
@@ -52,6 +52,8 @@ typedef struct {
     float vpp;      // 峰峰值 (V)
     float vmax;     // 最大电压 (V)
     float vmin;     // 最小电压 (V)
+    uint16_t raw_max;
+    uint16_t raw_min;
 } MeasureParams_t;
 
 void page_param(void);
@@ -67,5 +69,6 @@ void x_zoom_in(void);
 void x_zoom_out(void);
 void reset_view(void);
 void run_stop_toggle(void);
+
 
 #endif
