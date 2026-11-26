@@ -59,7 +59,19 @@ static uint8_t g_curr_wave[320] = {0};
 __attribute__((aligned(4))) uint16_t adc_buf[1024];
 uint8_t dma_full_flag = 0;
 __attribute__((aligned(4))) uint16_t raw_adc_buf[8192];
-static uint8_t g_decim_factor = 1;
+
+#define STREAM_HALF_SAMPLES  2048U
+#define STREAM_WORDS         2048U   // 复用 raw_adc_buf 前 4096 点作双半缓冲
+
+static volatile uint32_t g_decim_factor   = 1;
+static volatile uint32_t g_stream_acc     = 0;
+static volatile uint32_t g_stream_cnt     = 0;
+static volatile uint16_t g_stream_out_idx = 0;
+static volatile uint8_t  g_stream_active  = 0;
+static volatile uint8_t  g_stream_done    = 0;
+static uint8_t  g_coarse_stage            = 0;
+static uint32_t g_wait_timeout_ms         = 150;
+
 volatile uint8_t rx_data = '0';
 State current_state = Coarse_Init;
 static float g_active_fs = FS_COARSE;
@@ -89,8 +101,17 @@ static void MX_DAC_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+
+static void USER_DCMI_STOP();
+static void Stream_ProcessHalf(const uint16_t *src, uint32_t len);
+static void Stream_DMA_HalfCplt(DMA_HandleTypeDef *hdma);
+static void DCMI_StartDecimCapture(uint32_t decim);
+static void Finish_CaptureBuffer(void);
+
 static void DCMI_ForceReset(void)
 {
+    g_stream_active = 0;
+    g_stream_done   = 0;
     __HAL_DCMI_DISABLE(&hdcmi);
     hdcmi.Instance->CR &= ~DCMI_CR_CAPTURE;
     HAL_DMA_Abort(&hdma_dcmi);
@@ -138,15 +159,7 @@ static void delay_us_systick(uint32_t us)
     }
 }
 
-static void DCMI_StartCapture(uint16_t word_len)
-{
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
-    HAL_DCMI_Start_DMA(&hdcmi, DCMI_MODE_SNAPSHOT, (uint32_t)raw_adc_buf, word_len);
 
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
-    delay_us_systick(15);
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
-}
 /* USER CODE END 0 */
 
 /**
@@ -203,14 +216,8 @@ int main(void)
     /* 1. 页面切换处理 */
     if (page_change_flag) {
       page_change_flag = 0;
-
       // 直接关闭 DCMI 并强制中止 DMA，避免 HAL_DCMI_Stop 1000ms 超时锁死 DMA
-      __HAL_DCMI_DISABLE(&hdcmi);
-      hdcmi.Instance->CR &= ~DCMI_CR_CAPTURE;
-      HAL_DMA_Abort(&hdma_dcmi);
-      hdcmi.State = HAL_DCMI_STATE_READY;
-      __HAL_DCMI_CLEAR_FLAG(&hdcmi, DCMI_FLAG_OVFRI | DCMI_FLAG_ERRRI | DCMI_FLAG_FRAMERI);
-
+      USER_DCMI_STOP();
       current_state = Coarse_Init;
       memset(g_last_wave, 0, sizeof(g_last_wave));
 
@@ -219,7 +226,7 @@ int main(void)
         case PAGE_WAVE:    page_wave();    break;
         case PAGE_PARAM:   page_param();   break;
       }
-  }
+    }
 
     if (wave_div_change_flag && current_page == PAGE_WAVE) {
       char strtemp[4] = {'\0'};
@@ -233,82 +240,85 @@ int main(void)
     /* 2. 粗测 -> 精测状态机调度 */
     switch (current_state) {
       case Coarse_Init:
-      if (HAL_GetTick() - last_frame_tick >= 33) {
-        last_frame_tick = HAL_GetTick();
-        g_decim_factor = 1;
-        g_active_fs = TIM1_SetSampleRate(1000000.0f);
-        DCMI_StartCapture(512); // 1024 点
-        wait_start_tick = HAL_GetTick();
-        current_state = Coarse_Wait;
-      }
-      break;
-
-      case Coarse_Wait:
-        if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_READY) {
-          memcpy(adc_buf, raw_adc_buf, 1024 * sizeof(uint16_t));
-          measure_signal(adc_buf, 1024, g_active_fs);
-          if (AFE_AutoRangeUpdate(current_params.raw_min, current_params.raw_max)) {
-            current_state = Coarse_Init; // 换挡后等待下一帧(33ms)建立稳定
-          } else {
-            current_state = Fine_Init;
-          }
-        } else if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_ERROR ||
-                  (HAL_GetTick() - wait_start_tick > 100)) {
-          DCMI_ForceReset();
-          current_state = Coarse_Init;
+        if (g_coarse_stage > 0 || (HAL_GetTick() - last_frame_tick >= 33)) {
+          if (g_coarse_stage == 0) last_frame_tick = HAL_GetTick();
+          // 三级粗测: 1MHz(>=1.5kHz) -> 62.5kHz(>=90Hz) -> 4kHz(>=6Hz)
+          static const uint32_t k_coarse_decim[3] = { 1U, 16U, 250U };
+          uint32_t decim = k_coarse_decim[g_coarse_stage];
+          float hw_fs = TIM1_SetSampleRate(1000000.0f);
+          g_active_fs = hw_fs / (float)decim;
+          DCMI_StartDecimCapture(decim);
+          wait_start_tick = HAL_GetTick();
+          current_state = Coarse_Wait;
         }
         break;
 
-      case Fine_Init:
-        if (current_params.freq >= 5500.0f) {
-          // 高频：1x 直采，硬件时钟 >= 1 MHz
-          float target_fs = current_params.freq * 128.0f;
-          if (target_fs < 1000000.0f) target_fs = 1000000.0f;
-          g_decim_factor = 1;
-          g_active_fs = TIM1_SetSampleRate(target_fs);
-          DCMI_StartCapture(512);
-        } else if (s_current_tb_idx >= 10) {
-          // 2ms 大时基：硬件 1 MHz 采 8192 点，8x 抽取等效 125 kHz（窗口 8.19ms）
-          float hw_fs = TIM1_SetSampleRate(1000000.0f);
-          g_decim_factor = 8;
-          g_active_fs = hw_fs / 8.0f;
-          DCMI_StartCapture(4096);
-        } else {
-          // 常规低频：硬件 1 MHz 采 4096 点，4x 抽取等效 250 kHz（窗口 4.10ms）
-          float hw_fs = TIM1_SetSampleRate(1000000.0f);
-          g_decim_factor = 4;
-          g_active_fs = hw_fs / 4.0f;
-          DCMI_StartCapture(2048);
+      case Coarse_Wait: {
+        uint8_t done = g_stream_active ? g_stream_done
+                                       : (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_READY);
+        if (done) {
+          Finish_CaptureBuffer();
+          measure_signal(adc_buf, 1024, g_active_fs);
+
+          if (current_params.freq < 1.0f && g_coarse_stage < 2) {
+            g_coarse_stage++;
+            current_state = Coarse_Init;
+          } else {
+            uint8_t stage_end = g_coarse_stage;
+            g_coarse_stage = 0;
+            if (AFE_AutoRangeUpdate(current_params.raw_min, current_params.raw_max)) {
+              current_state = Coarse_Init;
+            } else if (current_params.freq < 1.0f && stage_end == 2) {
+              current_state = Process; // 纯直流/空载直接复用 4kHz 采样结果
+            } else {
+              current_state = Fine_Init;
+            }
+          }
+        } else if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_ERROR ||
+                  (HAL_GetTick() - wait_start_tick > g_wait_timeout_ms)) {
+          DCMI_ForceReset();
+          g_coarse_stage = 0;
+          current_state = Coarse_Init;
         }
+        break;
+      }
+
+      case Fine_Init: {
+        float target_fs = current_params.freq * 128.0f; // 8周期动态变频
+        uint32_t decim = 1U;
+        if (target_fs < 1000000.0f) {
+          decim = (uint32_t)(1000000.0f / target_fs) + 1U;
+          if (decim > 1000U) decim = 1000U; // 最低等效 1kHz (可测至 ~2Hz)
+        }
+        float hw_target = target_fs * (float)decim;
+        if (hw_target < 1000000.0f) hw_target = 1000000.0f;
+
+        float hw_fs = TIM1_SetSampleRate(hw_target);
+        g_active_fs = hw_fs / (float)decim;
+        DCMI_StartDecimCapture(decim);
         wait_start_tick = HAL_GetTick();
         current_state = Fine_Wait;
-      break;
-      case Fine_Wait:
-        if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_READY) {
-          if (g_decim_factor > 1) {
-            uint8_t shift = (g_decim_factor == 8) ? 3 : 2;
-            for (uint16_t i = 0; i < 1024; i++) {
-              uint32_t sum = 0;
-              uint32_t base = i * g_decim_factor;
-              for (uint8_t k = 0; k < g_decim_factor; k++) {
-                sum += raw_adc_buf[base + k];
-              }
-              adc_buf[i] = (uint16_t)(sum >> shift);
-            }
-          } else {
-            memcpy(adc_buf, raw_adc_buf, 1024 * sizeof(uint16_t));
-          }
+        break;
+      }
+
+      case Fine_Wait: {
+        uint8_t done = g_stream_active ? g_stream_done
+                                       : (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_READY);
+        if (done) {
+          Finish_CaptureBuffer();
           current_state = Process;
         } else if (HAL_DCMI_GetState(&hdcmi) == HAL_DCMI_STATE_ERROR ||
-                  (HAL_GetTick() - wait_start_tick > 100)) {
+                  (HAL_GetTick() - wait_start_tick > g_wait_timeout_ms)) {
           DCMI_ForceReset();
+          g_coarse_stage = 0;
           current_state = Coarse_Init;
         }
         break;
-        case Process:
+      }
+      case Process:
         // 1. 精测信号参数计算
         measure_signal(adc_buf, 1024, g_active_fs);
-        if (g_active_fs > FS_LOW_FINE && current_params.freq < 10.0f) {
+        if (g_active_fs > FS_LOW_FINE && current_params.freq < 1.0f) {
           current_state = Coarse_Init;
           break;
         }
@@ -334,7 +344,7 @@ int main(void)
             uint16_t trig_start = 260; // 预留 260 点预触发历史供右移查看
             uint16_t trig_idx = trig_start;
 
-            uint16_t period_pts = (current_params.freq > 10.0f) ? (uint16_t)(g_active_fs / current_params.freq) : 125;
+            uint16_t period_pts = (current_params.freq > 1.0f) ? (uint16_t)(g_active_fs / current_params.freq) : 125;
             uint16_t search_limit = (uint16_t)(period_pts * 1.3f) + 10;
             if (search_limit > 400) search_limit = 400;
             uint16_t search_end = trig_start + search_limit;
@@ -749,8 +759,106 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void USER_DCMI_STOP() {
+  g_stream_active = 0;
+  g_stream_done   = 0;
+  __HAL_DCMI_DISABLE(&hdcmi);
+  hdcmi.Instance->CR &= ~DCMI_CR_CAPTURE;
+  HAL_DMA_Abort(&hdma_dcmi);
+  hdcmi.State = HAL_DCMI_STATE_READY;
+  __HAL_DCMI_CLEAR_FLAG(&hdcmi, DCMI_FLAG_OVFRI | DCMI_FLAG_ERRRI | DCMI_FLAG_FRAMERI);
 
+}
 
+static void Stream_ProcessHalf(const uint16_t *src, uint32_t len)
+{
+    if (!g_stream_active || g_stream_done) return;
+    uint32_t decim = g_decim_factor;
+    uint32_t acc   = g_stream_acc;
+    uint32_t cnt   = g_stream_cnt;
+    uint16_t idx   = g_stream_out_idx;
+
+    for (uint32_t i = 0; i < len; i++) {
+        acc += src[i];
+        if (++cnt >= decim) {
+            adc_buf[idx++] = (uint16_t)((acc + (decim >> 1)) / decim);
+            acc = 0;
+            cnt = 0;
+            if (idx >= 1024U) {
+                g_stream_done = 1;
+                break;
+            }
+        }
+    }
+    g_stream_acc     = acc;
+    g_stream_cnt     = cnt;
+    g_stream_out_idx = idx;
+}
+
+static void Stream_DMA_HalfCplt(DMA_HandleTypeDef *hdma)
+{
+    (void)hdma;
+    Stream_ProcessHalf(&raw_adc_buf[0], STREAM_HALF_SAMPLES);
+}
+
+static void Stream_DMA_FullCplt(DMA_HandleTypeDef *hdma)
+{
+    (void)hdma;
+    Stream_ProcessHalf(&raw_adc_buf[STREAM_HALF_SAMPLES], STREAM_HALF_SAMPLES);
+}
+
+static void DCMI_StartDecimCapture(uint32_t decim)
+{
+    g_decim_factor    = decim;
+    g_wait_timeout_ms = (uint32_t)(1024000.0f / g_active_fs) + 150U;
+
+    if (decim <= 8U) {
+        g_stream_active = 0;
+        g_stream_done   = 0;
+        if (hdma_dcmi.Init.Mode != DMA_NORMAL) {
+            hdma_dcmi.Init.Mode = DMA_NORMAL;
+            HAL_DMA_Init(&hdma_dcmi);
+        }
+        hdma_dcmi.XferHalfCpltCallback = NULL;
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+        HAL_DCMI_Start_DMA(&hdcmi, DCMI_MODE_SNAPSHOT, (uint32_t)raw_adc_buf, (uint16_t)(512U * decim));
+    } else {
+        g_stream_acc     = 0;
+        g_stream_cnt     = 0;
+        g_stream_out_idx = 0;
+        g_stream_done    = 0;
+        g_stream_active  = 1;
+        if (hdma_dcmi.Init.Mode != DMA_CIRCULAR) {
+            hdma_dcmi.Init.Mode = DMA_CIRCULAR;
+            HAL_DMA_Init(&hdma_dcmi);
+        }
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+        HAL_DCMI_Start_DMA(&hdcmi, DCMI_MODE_CONTINUOUS, (uint32_t)raw_adc_buf, STREAM_WORDS);
+        hdma_dcmi.XferHalfCpltCallback = Stream_DMA_HalfCplt;
+        hdma_dcmi.XferCpltCallback     = Stream_DMA_FullCplt;
+        __HAL_DMA_ENABLE_IT(&hdma_dcmi, DMA_IT_HT);
+    }
+
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
+    delay_us_systick(15);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
+}
+
+static void Finish_CaptureBuffer(void)
+{
+    if (g_stream_active) {
+        DCMI_ForceReset(); // 流式模式已直接写入 adc_buf，停掉连续采集即可
+    } else if (g_decim_factor > 1U) {
+        for (uint16_t i = 0; i < 1024U; i++) {
+            uint32_t sum = 0, base = (uint32_t)i * g_decim_factor;
+            for (uint32_t k = 0; k < g_decim_factor; k++) sum += raw_adc_buf[base + k];
+            adc_buf[i] = (uint16_t)((sum + (g_decim_factor >> 1)) / g_decim_factor);
+        }
+    } else {
+        memcpy(adc_buf, raw_adc_buf, 1024U * sizeof(uint16_t));
+    }
+}
+ 
 void HAL_DCMI_FrameEventCallback(DCMI_HandleTypeDef *hdcmi) {
   dma_full_flag = 1;
 }

@@ -2,6 +2,7 @@
 #define __AFE_CTRL_H
 
 #include "main.h"
+
 #include <stdint.h>
 
 /* ==================== 1. 硬件引脚与电气参数（按实板修改） ==================== */

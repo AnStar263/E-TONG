@@ -37,6 +37,7 @@ volatile uint16_t g_v_scale = 1;
 static int16_t g_y_offset = 0;
 
 #define TB_TABLE_SIZE         11
+#define TB_DISP_SIZE          16   // 顶栏时基显示表长度：给 g_tb_table 用
 #define TB_MID_INDEX          6
 
 volatile int16_t g_x_offset = 0;
@@ -57,18 +58,13 @@ static MeasureParams_t last_params = {
     .vmin = -999.0f
 };
 
-static const TimeBase_t g_tb_table[TB_TABLE_SIZE] = {
-    {   1.0e-6f, "  1us" }, 
-    {   2.0e-6f, "  2us" }, 
-    {   5.0e-6f, "  5us" },
-    {  10.0e-6f, " 10us" }, 
-    {  20.0e-6f, " 20us" }, 
-    {  50.0e-6f, " 50us" },
-    { 100.0e-6f, "100us" }, 
-    { 200.0e-6f, "200us" }, 
-    { 500.0e-6f, "500us" },
-    {   1.0e-3f, "  1ms" }, 
-    {   2.0e-3f, "  2ms" }
+static const TimeBase_t g_tb_table[TB_DISP_SIZE] = {
+    { 1.0e-6f, "  1us" }, { 2.0e-6f, "  2us" }, { 5.0e-6f, "  5us" },
+    { 10.0e-6f," 10us" }, { 20.0e-6f," 20us" }, { 50.0e-6f," 50us" },
+    { 100.0e-6f,"100us"}, { 200.0e-6f,"200us"}, { 500.0e-6f,"500us"},
+    { 1.0e-3f, "  1ms" }, { 2.0e-3f, "  2ms" }, { 5.0e-3f, "  5ms" },
+    { 10.0e-3f," 10ms" }, { 20.0e-3f," 20ms" }, { 50.0e-3f," 50ms" },
+    { 100.0e-3f,"100ms"}
 };
 
 // 对应 11 档时基的屏幕周期倍数（中心第 3 档严格对应 1.0 单周期）
@@ -114,7 +110,7 @@ uint8_t ui_calc_auto_timebase(float freq, float fs, float *out_step)
         s_current_tb_idx = TB_MID_INDEX; // 自适应模式下锁定 1.0 单周期档位
     }
 
-    if (freq > 10.0f) {
+    if (freq > 1.0f) {
         // 单周期采样点数 = fs / freq，映射到 320 像素宽度并乘以当前缩放系数
         float period_samples = fs / freq;
         float step = (period_samples * g_cycle_mult[s_current_tb_idx]) / 320.0f;
@@ -126,11 +122,11 @@ uint8_t ui_calc_auto_timebase(float freq, float fs, float *out_step)
     }
 
     // 计算当前对应的等效每格时基索引用于顶栏显示
-    if (s_auto_tb_enable && freq > 10.0f) {
+    if (s_auto_tb_enable && freq > 1.0f) {
         float target_div = (32.0f * (*out_step)) / fs; // 整屏320点(10格)对应的每格时间
         int best_idx = 0;
         float min_err = 1e9f;
-        for (int i = 0; i < TB_TABLE_SIZE; i++) {
+        for (int i = 0; i < TB_DISP_SIZE; i++) {
             float err = fabsf(g_tb_table[i].time_div - target_div);
             if (err < min_err) {
                 min_err = err;
@@ -145,6 +141,7 @@ uint8_t ui_calc_auto_timebase(float freq, float fs, float *out_step)
 
 void ui_update_topbar_timebase(uint8_t tb_idx, uint8_t force)
 {
+    if (tb_idx >= TB_DISP_SIZE) tb_idx = TB_DISP_SIZE - 1;
     static uint8_t s_last_rendered_tb = 0xFF;
     if (tb_idx == s_last_rendered_tb && !force) return;
     s_last_rendered_tb = tb_idx;
